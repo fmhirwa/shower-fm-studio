@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+.firebaserc
+.private/
+notes/
+docs/private/
+*.local.*
+*.webm
+*.wav
+*.mp4
+*.mid

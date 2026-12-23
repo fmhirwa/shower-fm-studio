@@ -1,0 +1,11 @@
+{
+  "name": "Shower FM — 3D Music Composer Studio",
+  "short_name": "Shower FM",
+  "description": "Hum like nobody's listening. Turn a hum or a vibe into a live 3D studio arrangement.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#09090B",
+  "theme_color": "#09090B",
+  "categories": ["music", "entertainment", "utilities"]
+}
