@@ -34,6 +34,15 @@ Every visual view locks at **0.00 ms** to the Web Audio lookahead clock and adap
 | **Prism** (`ridge`) | 3D Acoustic | 16 curved 3D Pitch Spectrum Monoliths with analog peak-hold caps, 4-bar horizon playhead rail, and feathered concert light beams. |
 | **Grid** (`matrix`) | 2D Hardware Matrix | Launchpad / Tenori-on inspired 16×8 illuminated LED Step Matrix with radial shockwave ripples, sweeping playhead beam, sustain tails, and active chord/bar deck header. |
 
+<table>
+  <tr>
+    <td align="center"><img src="./assets/screenshots/tunnel.png" alt="Tunnel 3D view" width="180" /><br /><sub><b>Tunnel</b> (3D Ribbon)</sub></td>
+    <td align="center"><img src="./assets/screenshots/orbit.png" alt="Orbit 3D view" width="180" /><br /><sub><b>Orbit</b> (16-Step Clock)</sub></td>
+    <td align="center"><img src="./assets/screenshots/prism.png" alt="Prism 3D view" width="180" /><br /><sub><b>Prism</b> (Pitch Towers)</sub></td>
+    <td align="center"><img src="./assets/screenshots/grid.png" alt="Grid 2D LED Matrix view" width="180" /><br /><sub><b>Grid</b> (2D LED Matrix)</sub></td>
+  </tr>
+</table>
+
 Tap the stage view pill at the top (or open **Studio → Sound**) to switch views live. Append `?projector=1&view=highway|orbital|ridge|matrix` for a clean full-screen projection feed.
 
 ### 2. Zero-Token Interactive Demo & Full Offline Studio
@@ -51,6 +60,10 @@ Use your phone as a wireless stage remote while a TV, laptop, or projector rende
   2. On your phone, open **Studio → Sound → TV & Projector Pair**, enter the code, and tap **Pair** (or visit `/?pair=K7QM`).
   3. Toggle **Mute Phone** to route full audio to the TV/projector speakers while controlling everything from your pocket.
 - **Google Cast Receiver (`/cast`)** — Built-in Cast Sender & Custom Web Receiver (`urn:x-cast:fm.shower.studio`) ready to activate via `CAST_APP_ID`.
+
+<p align="center">
+  <img src="./assets/screenshots/tv-pair.png" alt="Shower FM TV Pair 16:9 Orbit Projection" width="760" />
+</p>
 
 ### 4. Bring Your Own Key (BYOK), Model Controls & Thinking Budget
 - **Gemini & Verified OpenRouter BYOK** — Paste a **Gemini** or **OpenRouter** key in **Studio → Keys** (stored strictly in your browser's `localStorage`; forwarded only to `/api/*` proxy routes and never persisted on disk). OpenRouter keys are authenticated live via `/api/v1/key` with real-time capability discovery from `/api/v1/models` (audio-capable vs text-only models, reasoning support, and automatic retry fallbacks).
