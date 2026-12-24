@@ -8,7 +8,7 @@ import { useGoogleCastReceiver, type CastSyncPayload } from '@/hooks/useGoogleCa
 import { NoteHighway3D, type LiveVoiceState } from '@/visuals/NoteHighway3D';
 import { BrandLogo } from './BrandLogo';
 
-const VIEW_CYCLE: VisualViewId[] = ['highway', 'orbital', 'ridge'];
+const VIEW_CYCLE: VisualViewId[] = ['highway', 'orbital', 'ridge', 'matrix'];
 
 interface TvStageViewProps {
   mode: 'tv' | 'cast';

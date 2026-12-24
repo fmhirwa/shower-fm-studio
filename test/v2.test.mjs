@@ -54,10 +54,11 @@ async function run() {
   });
 
   try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     const base = `http://127.0.0.1:${PORT}`;
     const health = await waitForHealth(`${base}/api/health`);
     assert.equal(health.ok, true);
-    assert.equal(health.version, '2.2.0');
+    assert.equal(health.version, pkg.version);
 
     // 1. Default lifetime cap MUST be $1.00 & guest does not get ownerVerified
     const modelsRes = await fetch(`${base}/api/models`);
@@ -210,7 +211,51 @@ async function run() {
     await readUntil('event: unpair');
     sseCtrl.abort();
 
-    console.log('ALL V3.2 TESTS PASSED');
+    // 5. Unit tests for Gemini & OpenRouter Thinking Budget + OpenRouter Model Ranking
+    const {
+      buildGeminiThinkingConfig,
+      buildOpenRouterReasoning,
+      rankOpenRouterModels,
+    } = await import('../server.mjs');
+
+    // Gemini 4/Helium/3.x uses thinkingLevel + scales maxOutputTokens
+    const helOff = buildGeminiThinkingConfig('gemini-4-helium', 'off');
+    assert.deepEqual(helOff.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+    assert.equal(helOff.maxOutputTokens, 4096);
+    const helHigh = buildGeminiThinkingConfig('gemini-3.8-flash', 'high');
+    assert.deepEqual(helHigh.thinkingConfig, { thinkingLevel: 'HIGH' });
+    assert.equal(helHigh.maxOutputTokens, 12288);
+
+    // Gemini 2.5 uses numeric thinkingBudget
+    const g25Low = buildGeminiThinkingConfig('gemini-2.5-flash', 'low');
+    assert.deepEqual(g25Low.thinkingConfig, { thinkingBudget: 1024 });
+    assert.equal(g25Low.maxOutputTokens, 6144);
+    const g25Off = buildGeminiThinkingConfig('gemini-2.5-flash-lite', 'off');
+    assert.deepEqual(g25Off.thinkingConfig, { thinkingBudget: 0 });
+
+    // OpenRouter unified reasoning parameter
+    const orOff = buildOpenRouterReasoning('off', true);
+    assert.deepEqual(orOff.reasoning, { enabled: false });
+    const orMed = buildOpenRouterReasoning('medium', true);
+    assert.deepEqual(orMed.reasoning, { effort: 'medium' });
+    assert.equal(orMed.max_tokens, 8192);
+    const orNoReason = buildOpenRouterReasoning('high', false);
+    assert.equal(orNoReason.reasoning, undefined);
+
+    // OpenRouter dynamic catalog ranking separates fast vs audio-capable deep models
+    const ranked = rankOpenRouterModels([
+      { id: 'openai/text-embedding-3-small', architecture: { output_modalities: ['embeddings'] } },
+      { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5', architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] }, supported_parameters: ['reasoning'] },
+      { id: 'google/gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', architecture: { input_modalities: ['text', 'audio'], output_modalities: ['text'] }, supported_parameters: ['response_format', 'reasoning'] },
+      { id: 'google/gemini-3.8-flash', name: 'Gemini 3.8 Flash', architecture: { input_modalities: ['text', 'audio'], output_modalities: ['text'] }, supported_parameters: ['response_format', 'reasoning'] },
+    ]);
+    assert.equal(ranked.defaultDeep, 'google/gemini-3.8-flash');
+    assert.equal(ranked.defaultFast, 'google/gemini-2.5-flash-lite');
+    assert.ok(!ranked.models.includes('openai/text-embedding-3-small'), 'Embedding models must be excluded');
+    assert.equal(ranked.byId.get('google/gemini-3.8-flash')?.supportsAudio, true);
+    assert.equal(ranked.byId.get('anthropic/claude-sonnet-4.5')?.supportsAudio, false);
+
+    console.log('ALL V1.0.0 TESTS PASSED');
   } finally {
     child.kill('SIGTERM');
     try { fs.unlinkSync(tmpBudget); } catch { /* ignore */ }

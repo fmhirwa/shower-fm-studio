@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || '1.0.0';
 const DIST_DIR = path.join(__dirname, 'dist');
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1');
@@ -164,10 +165,19 @@ const accessRequests = [];
 const modelCache = {
   fetchedAt: 0,
   models: [],
+  modelOptions: [],
   lyriaModels: [],
   defaultLite: '',
   defaultMultimodal: '',
   defaultLyriaClip: '',
+};
+const openRouterCatalogCache = {
+  fetchedAt: 0,
+  models: [],
+  modelOptions: [],
+  byId: new Map(),
+  defaultFast: '',
+  defaultDeep: '',
 };
 
 let budgetState = { lifetimeSpentUsd: 0, lyriaCalls: 0, byIp: {} };
@@ -354,10 +364,209 @@ function rankLyriaClipModel(name) {
   return 50;
 }
 
+export function normalizeThinkingLevel(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'low' || v === 'medium' || v === 'high' || v === 'off') return v;
+  if (v === 'minimal' || v === 'none' || v === '0') return 'off';
+  return 'off';
+}
+
+export function buildGeminiThinkingConfig(modelName, rawLevel) {
+  const level = normalizeThinkingLevel(rawLevel);
+  const lower = String(modelName || '').toLowerCase();
+  const maxOutputTokens =
+    level === 'high' ? 12288 : level === 'medium' ? 8192 : level === 'low' ? 6144 : 4096;
+
+  // Gemini 1.5 / 2.0 don't accept thinkingConfig
+  if (lower.includes('gemini-1.5') || lower.includes('gemini-2.0')) {
+    return { thinkingConfig: undefined, maxOutputTokens: 4096 };
+  }
+
+  // Gemini 2.5 uses numeric thinkingBudget (0..8192)
+  if (lower.includes('2.5')) {
+    const budgetMap = { off: 0, low: 1024, medium: 4096, high: 8192 };
+    return {
+      thinkingConfig: { thinkingBudget: budgetMap[level] },
+      maxOutputTokens,
+    };
+  }
+
+  // Gemini 3.x / 4 / Helium / Neon / Hydrogen use thinkingLevel (MINIMAL | LOW | MEDIUM | HIGH)
+  const levelMap = { off: 'MINIMAL', low: 'LOW', medium: 'MEDIUM', high: 'HIGH' };
+  return {
+    thinkingConfig: { thinkingLevel: levelMap[level] },
+    maxOutputTokens,
+  };
+}
+
+export function buildOpenRouterReasoning(rawLevel, supportsReasoning = true) {
+  const level = normalizeThinkingLevel(rawLevel);
+  const max_tokens =
+    level === 'high' ? 12288 : level === 'medium' ? 8192 : level === 'low' ? 6144 : 4096;
+
+  if (!supportsReasoning) {
+    return { reasoning: undefined, max_tokens: 4096 };
+  }
+
+  if (level === 'off') {
+    return { reasoning: { enabled: false }, max_tokens };
+  }
+  return { reasoning: { effort: level }, max_tokens };
+}
+
+function rankOpenRouterFastScore(m) {
+  const id = m.id.toLowerCase();
+  if (id === 'google/gemini-3.5-flash-lite') return 130;
+  if (id === 'google/gemini-2.5-flash-lite') return 125;
+  if (id.startsWith('google/gemini-') && id.includes('flash-lite')) return 120;
+  if (id === 'google/gemini-3.8-flash') return 112;
+  if (id === 'google/gemini-2.5-flash') return 108;
+  if (id.startsWith('google/gemini-') && id.includes('flash')) return 104;
+  if (id === 'openai/gpt-4.1-mini') return 98;
+  if (id === 'openai/gpt-4o-mini') return 94;
+  if (id.startsWith('anthropic/claude-') && id.includes('haiku')) return 92;
+  if (id.startsWith('openai/gpt-5') && id.includes('mini')) return 96;
+  if (id === 'deepseek/deepseek-chat') return 85;
+  if (id === 'openrouter/auto') return 75;
+  return 20;
+}
+
+function rankOpenRouterDeepScore(m) {
+  const id = m.id.toLowerCase();
+  const audioBonus = m.supportsAudio ? 28 : 0;
+  if (id.startsWith('google/gemini-4') || id.includes('helium')) return 130 + audioBonus;
+  if (id === 'google/gemini-3.8-flash') return 122 + audioBonus;
+  if (id.startsWith('google/gemini-3') && id.includes('flash')) return 116 + audioBonus;
+  if (id === 'google/gemini-2.5-flash') return 112 + audioBonus;
+  if (id.startsWith('google/gemini-2.5-pro') || id.startsWith('google/gemini-3') && id.includes('pro')) return 108 + audioBonus;
+  if (id.startsWith('openai/gpt-4o-audio')) return 105 + audioBonus;
+  if (id.startsWith('anthropic/claude-sonnet-4') || id.startsWith('anthropic/claude-4')) return 106;
+  if (id.startsWith('anthropic/claude-3.7-sonnet') || id.startsWith('anthropic/claude-3.5-sonnet')) return 102;
+  if (id.startsWith('openai/gpt-5')) return 104 + audioBonus;
+  if (id.startsWith('openai/gpt-4.1') && !id.includes('mini') && !id.includes('nano')) return 98;
+  if (id.startsWith('openai/gpt-4o') && !id.includes('mini')) return 94;
+  if (id.startsWith('deepseek/deepseek-r1') || id.startsWith('deepseek/deepseek-chat')) return 86;
+  if (id.startsWith('qwen/qwen3') || id.startsWith('meta-llama/llama-4')) return 80;
+  if (id === 'openrouter/auto') return 78;
+  return 20 + audioBonus;
+}
+
+export function rankOpenRouterModels(rawModels) {
+  const excluded = /(embed|moderation|whisper|tts|imagen|dall-e|flux|stable-diffusion|sora|veo|lyria|rerank|guard)/i;
+  const parsed = [];
+  for (const m of Array.isArray(rawModels) ? rawModels : []) {
+    if (!m || typeof m.id !== 'string') continue;
+    const id = m.id.trim();
+    if (!id || excluded.test(id)) continue;
+    const inMods = Array.isArray(m.architecture?.input_modalities) ? m.architecture.input_modalities : [];
+    const outMods = Array.isArray(m.architecture?.output_modalities) ? m.architecture.output_modalities : ['text'];
+    if (outMods.length > 0 && !outMods.includes('text')) continue;
+    const params = Array.isArray(m.supported_parameters) ? m.supported_parameters : [];
+    const supportsAudio = inMods.includes('audio');
+    const supportsReasoning =
+      params.includes('reasoning') ||
+      params.includes('include_reasoning') ||
+      /(gemini-2\.5|gemini-3|gemini-4|helium|claude-3\.7|claude-4|claude-sonnet-4|claude-opus-4|o1|o3|o4|gpt-5|deepseek-r1|qwq)/i.test(id);
+    const supportsJson = params.length === 0 ? true : params.includes('response_format') || params.includes('structured_outputs');
+    parsed.push({
+      id,
+      name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : id,
+      supportsAudio,
+      supportsReasoning,
+      supportsJson,
+    });
+  }
+
+  const byDeep = [...parsed].sort((a, b) => rankOpenRouterDeepScore(b) - rankOpenRouterDeepScore(a));
+  const byFast = [...parsed].sort((a, b) => rankOpenRouterFastScore(b) - rankOpenRouterFastScore(a));
+
+  const preferredFamilies = /^(google\/|anthropic\/|openai\/|deepseek\/|meta-llama\/|qwen\/|mistralai\/|x-ai\/|openrouter\/auto)/i;
+  const topCurated = [
+    ...byDeep.filter((m) => preferredFamilies.test(m.id) || m.supportsAudio),
+    ...byFast.filter((m) => preferredFamilies.test(m.id)),
+    ...byDeep,
+  ];
+  const seen = new Set();
+  const modelOptions = [];
+  for (const m of topCurated) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    modelOptions.push(m);
+    if (modelOptions.length >= 60) break;
+  }
+
+  return {
+    models: modelOptions.map((m) => m.id),
+    modelOptions,
+    byId: new Map(parsed.map((m) => [m.id, m])),
+    defaultDeep: byDeep[0]?.id || 'google/gemini-2.5-flash',
+    defaultFast: byFast[0]?.id || byDeep[0]?.id || 'google/gemini-2.5-flash-lite',
+  };
+}
+
+async function verifyOpenRouterKey(apiKey) {
+  const res = await fetch('https://openrouter.ai/api/v1/key', {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'HTTP-Referer': 'https://shower-fm.cloud.run',
+      'X-OpenRouter-Title': 'Shower FM Studio',
+    },
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    let msg = `OpenRouter key rejected (${res.status})`;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed?.error?.message) msg = parsed.error.message;
+    } catch {
+      // keep default
+    }
+    return { valid: false, error: msg, keyInfo: null };
+  }
+  const payload = await res.json().catch(() => ({}));
+  const d = payload?.data || {};
+  return {
+    valid: true,
+    error: '',
+    keyInfo: {
+      label: typeof d.label === 'string' ? d.label : '',
+      usage: typeof d.usage === 'number' ? d.usage : null,
+      limit: typeof d.limit === 'number' ? d.limit : null,
+      limitRemaining: typeof d.limit_remaining === 'number' ? d.limit_remaining : null,
+      isFreeTier: Boolean(d.is_free_tier),
+    },
+  };
+}
+
+async function discoverOpenRouterCatalog(apiKey) {
+  const now = Date.now();
+  if (openRouterCatalogCache.models.length > 0 && now - openRouterCatalogCache.fetchedAt < 60 * 60 * 1000) {
+    return openRouterCatalogCache;
+  }
+  const res = await fetch('https://openrouter.ai/api/v1/models', {
+    headers: {
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      'HTTP-Referer': 'https://shower-fm.cloud.run',
+      'X-OpenRouter-Title': 'Shower FM Studio',
+    },
+  });
+  if (!res.ok) throw new Error(`OpenRouter model catalog failed (${res.status})`);
+  const data = await res.json();
+  const ranked = rankOpenRouterModels(data.data || []);
+  openRouterCatalogCache.fetchedAt = now;
+  openRouterCatalogCache.models = ranked.models;
+  openRouterCatalogCache.modelOptions = ranked.modelOptions;
+  openRouterCatalogCache.byId = ranked.byId;
+  openRouterCatalogCache.defaultFast = ranked.defaultFast;
+  openRouterCatalogCache.defaultDeep = ranked.defaultDeep;
+  return openRouterCatalogCache;
+}
+
 async function discoverGeminiModels(apiKey) {
   if (!apiKey) {
     return {
       models: [],
+      modelOptions: [],
       lyriaModels: [],
       defaultLite: '',
       defaultMultimodal: '',
@@ -368,6 +577,7 @@ async function discoverGeminiModels(apiKey) {
   if (modelCache.models.length > 0 && now - modelCache.fetchedAt < 60 * 60 * 1000) {
     return {
       models: modelCache.models,
+      modelOptions: modelCache.modelOptions,
       lyriaModels: modelCache.lyriaModels,
       defaultLite: modelCache.defaultLite,
       defaultMultimodal: modelCache.defaultMultimodal,
@@ -381,14 +591,19 @@ async function discoverGeminiModels(apiKey) {
   if (!res.ok) throw new Error(`Gemini model discovery failed (${res.status})`);
   const data = await res.json();
 
-  const allGenNames = (data.models || [])
-    .filter(
-      (m) =>
-        Array.isArray(m.supportedGenerationMethods) &&
-        m.supportedGenerationMethods.includes('generateContent') &&
-        typeof m.name === 'string'
-    )
-    .map((m) => m.name.replace(/^models\//, ''));
+  const rawMap = new Map();
+  const allGenNames = [];
+  for (const m of data.models || []) {
+    if (
+      Array.isArray(m.supportedGenerationMethods) &&
+      m.supportedGenerationMethods.includes('generateContent') &&
+      typeof m.name === 'string'
+    ) {
+      const cleanId = m.name.replace(/^models\//, '');
+      allGenNames.push(cleanId);
+      rawMap.set(cleanId, m);
+    }
+  }
 
   const composeModels = [...new Set(allGenNames.filter(isCompatibleComposeModel))].sort(
     (a, b) => rankMultimodalModel(b) - rankMultimodalModel(a)
@@ -397,12 +612,24 @@ async function discoverGeminiModels(apiKey) {
   const lyriaModels = [...new Set(allGenNames.filter((n) => n.toLowerCase().startsWith('lyria-')))]
     .sort((a, b) => rankLyriaClipModel(b) - rankLyriaClipModel(a));
 
+  const modelOptions = composeModels.map((id) => {
+    const raw = rawMap.get(id);
+    const lower = id.toLowerCase();
+    return {
+      id,
+      name: typeof raw?.displayName === 'string' && raw.displayName.trim() ? raw.displayName.trim() : id,
+      supportsAudio: true,
+      supportsReasoning: !lower.includes('1.5') && !lower.includes('2.0'),
+    };
+  });
+
   const defaultMultimodal = composeModels[0] || '';
   const defaultLite = liteSorted[0] || defaultMultimodal;
   const defaultLyriaClip = lyriaModels[0] || '';
 
   modelCache.fetchedAt = now;
   modelCache.models = composeModels;
+  modelCache.modelOptions = modelOptions;
   modelCache.lyriaModels = lyriaModels;
   modelCache.defaultLite = defaultLite;
   modelCache.defaultMultimodal = defaultMultimodal;
@@ -410,6 +637,7 @@ async function discoverGeminiModels(apiKey) {
 
   return {
     models: composeModels,
+    modelOptions,
     lyriaModels,
     defaultLite,
     defaultMultimodal,
@@ -784,6 +1012,7 @@ async function callGeminiWithRouting({
   apiKey,
   preferredModel,
   tier,
+  thinkingLevel,
   state,
   prompt,
   audioWavBase64,
@@ -822,24 +1051,32 @@ async function callGeminiWithRouting({
   for (const modelName of uniqueCandidates) {
     const lowerName = modelName.toLowerCase();
     const isLite = lowerName.includes('lite');
-    const supportsThinking = lowerName.includes('helium') || lowerName.includes('2.5-flash');
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: buildDeltaComposerPrompt() }] },
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            temperature: 0.78,
-            maxOutputTokens: 4096,
-            responseMimeType: 'application/json',
-            ...(supportsThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
-          },
-        }),
-      }
-    );
+    const { thinkingConfig, maxOutputTokens } = buildGeminiThinkingConfig(modelName, thinkingLevel);
+
+    const postOnce = async (cfg) =>
+      fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: buildDeltaComposerPrompt() }] },
+            contents: [{ role: 'user', parts }],
+            generationConfig: {
+              temperature: 0.78,
+              maxOutputTokens,
+              responseMimeType: 'application/json',
+              ...(cfg ? { thinkingConfig: cfg } : {}),
+            },
+          }),
+        }
+      );
+
+    let res = await postOnce(thinkingConfig);
+    // If a specific Gemini model rejects a thinkingConfig value (e.g. MINIMAL/MEDIUM on Pro), retry safely without thinkingConfig
+    if (res.status === 400 && thinkingConfig) {
+      res = await postOnce(undefined);
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -866,47 +1103,108 @@ async function callGeminiWithRouting({
   throw lastErr || new Error('Gemini request failed');
 }
 
-async function callOpenRouter({ apiKey, model, state, prompt, audioWavBase64, humNotes }) {
-  const chosenModel = model || 'google/gemini-2.0-flash-001';
-  const summary = summarizeStateForPrompt(state, humNotes);
-  const userContent = [
-    {
-      type: 'text',
-      text: `Current state:\n${JSON.stringify(summary)}\n\nUser request: ${prompt || 'Listen to the attached audio and apply the musical request.'}`,
-    },
-  ];
-  if (audioWavBase64) {
-    userContent.push({
-      type: 'input_audio',
-      input_audio: { data: audioWavBase64, format: 'wav' },
-    });
+async function callOpenRouter({ apiKey, model, tier, thinkingLevel, state, prompt, audioWavBase64, humNotes }) {
+  let catalog = openRouterCatalogCache;
+  if (catalog.models.length === 0) {
+    try {
+      catalog = await discoverOpenRouterCatalog(apiKey);
+    } catch {
+      // Fall through to safe defaults
+    }
   }
 
-  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'X-Title': 'Shower FM',
-    },
-    body: JSON.stringify({
+  const chosenModel =
+    (typeof model === 'string' && model.includes('/') ? model.trim() : '') ||
+    (tier === 'lite' && !audioWavBase64 ? catalog.defaultFast : catalog.defaultDeep) ||
+    'google/gemini-2.5-flash';
+
+  const meta = catalog.byId?.get(chosenModel);
+  const supportsAudio = meta ? meta.supportsAudio : /gemini|gpt-4o-audio|gpt-audio/i.test(chosenModel);
+  const supportsReasoning = meta ? meta.supportsReasoning : true;
+  const supportsJson = meta ? meta.supportsJson : true;
+  const { reasoning, max_tokens } = buildOpenRouterReasoning(thinkingLevel, supportsReasoning);
+
+  const summary = summarizeStateForPrompt(state, humNotes);
+  const audioFallbackNote =
+    audioWavBase64 && !supportsAudio
+      ? ' (Note: raw audio omitted because this model is text-only — use the pitch-snapped humNotes in the state summary if present.)'
+      : '';
+
+  const buildBody = ({ useAudio, useJsonFormat, useReasoning }) => {
+    const userContent = [
+      {
+        type: 'text',
+        text: `Currently playing session:\n${JSON.stringify(summary)}\n\nUser request: ${
+          prompt || 'Listen to the attached audio and apply the musical request.'
+        }${audioFallbackNote}`,
+      },
+    ];
+    if (audioWavBase64 && useAudio) {
+      userContent.push({
+        type: 'input_audio',
+        input_audio: { data: audioWavBase64, format: 'wav' },
+      });
+    }
+    return {
       model: chosenModel,
-      response_format: { type: 'json_object' },
+      temperature: 0.78,
+      max_tokens,
+      ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+      ...(useReasoning && reasoning ? { reasoning } : {}),
       messages: [
         { role: 'system', content: buildDeltaComposerPrompt() },
         { role: 'user', content: userContent },
       ],
-    }),
-  });
+    };
+  };
+
+  const postOpenRouter = (payload) =>
+    fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://shower-fm.cloud.run',
+        'X-OpenRouter-Title': 'Shower FM Studio',
+        'X-Title': 'Shower FM Studio',
+      },
+      body: JSON.stringify(payload),
+    });
+
+  let res = await postOpenRouter(
+    buildBody({ useAudio: supportsAudio, useJsonFormat: supportsJson, useReasoning: Boolean(reasoning) })
+  );
+
+  // Graceful retry if an upstream OpenRouter provider rejects response_format, reasoning, or input_audio with 400
+  if (res.status === 400) {
+    res = await postOpenRouter(buildBody({ useAudio: false, useJsonFormat: false, useReasoning: false }));
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`OpenRouter (${res.status}): ${errText.slice(0, 140)}`);
+    let msg = errText.slice(0, 160);
+    try {
+      const parsedErr = JSON.parse(errText);
+      if (parsedErr?.error?.message) msg = parsedErr.error.message;
+    } catch {
+      // keep raw snippet
+    }
+    throw new Error(`OpenRouter (${chosenModel}) ${res.status}: ${msg}`);
   }
 
   const data = await res.json();
-  const text = data?.choices?.[0]?.message?.content || '';
-  return { parsed: extractJsonObject(text), modelUsed: chosenModel, isLite: false };
+  if (data?.error?.message) {
+    throw new Error(`OpenRouter (${chosenModel}): ${data.error.message}`);
+  }
+  const msgContent = data?.choices?.[0]?.message?.content;
+  const text = Array.isArray(msgContent)
+    ? msgContent.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('')
+    : String(msgContent || '');
+  return {
+    parsed: extractJsonObject(text),
+    modelUsed: data?.model || chosenModel,
+    isLite: tier === 'lite',
+  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -917,7 +1215,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'Shower FM',
-      version: '2.2.0',
+      version: APP_VERSION,
       guestEnabled: Boolean(GUEST_API_KEY),
       lifetimeLimitUsd: GUEST_LIFETIME_BUDGET_USD,
       castAppId: CAST_APP_ID || undefined,
@@ -927,12 +1225,15 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/models' && req.method === 'GET') {
     const userGeminiKey = String(req.headers['x-gemini-key'] || '').trim();
     const userOrKey = String(req.headers['x-openrouter-key'] || '').trim();
+    const requestedProvider = String(req.headers['x-ai-provider'] || '').trim().toLowerCase();
     const ownerAuth = verifyOwnerPasscode(req.headers['x-owner-code'], ip);
     if (ownerAuth.locked) {
       return sendJson(res, 429, {
         models: [],
+        modelOptions: [],
         lyriaModels: [],
         keyValid: false,
+        activeProvider: 'offline',
         guestBudget: getGuestBudgetForIp(ip, false),
         castAppId: CAST_APP_ID,
         warning: 'Too many passcode attempts — try again in 15 minutes',
@@ -945,37 +1246,50 @@ const server = http.createServer(async (req, res) => {
     const ownerWarning =
       ownerAuth.attempted && !isOwner ? 'Invalid owner passcode' : undefined;
 
+    const useOpenRouter =
+      Boolean(userOrKey) && (requestedProvider === 'openrouter' || !userGeminiKey);
+
     try {
-      if (userOrKey && !userGeminiKey) {
-        const orRes = await fetch('https://openrouter.ai/api/v1/models', {
-          headers: { Authorization: `Bearer ${userOrKey}` },
-        });
-        if (!orRes.ok) {
+      if (useOpenRouter) {
+        const keyCheck = await verifyOpenRouterKey(userOrKey);
+        if (!keyCheck.valid) {
           return sendJson(res, 200, {
             models: [],
+            modelOptions: [],
             lyriaModels: [],
+            defaultFast: '',
+            defaultDeep: '',
+            defaultLyriaClip: '',
             keyValid: false,
+            activeProvider: 'openrouter',
             guestBudget,
             castAppId: CAST_APP_ID,
-            warning: `OpenRouter key rejected (${orRes.status})`,
+            warning: keyCheck.error || 'OpenRouter key rejected',
           });
         }
-        const orData = await orRes.json();
-        const compatible = (orData.data || [])
-          .map((m) => m.id)
-          .filter(
-            (id) =>
-              typeof id === 'string' &&
-              (id.includes('gemini-2.5-flash') || id.includes('gemini-2.0-flash') || id.includes('gpt-4o-mini'))
-          )
-          .slice(0, 10);
+        const catalog = await discoverOpenRouterCatalog(userOrKey);
+        // If a Gemini key or server key is ALSO available, report Lyria availability for vocals
+        let lyriaModels = [];
+        let defaultLyriaClip = '';
+        if (effectiveGeminiKey) {
+          try {
+            const gemDisc = await discoverGeminiModels(effectiveGeminiKey);
+            lyriaModels = gemDisc.lyriaModels;
+            defaultLyriaClip = gemDisc.defaultLyriaClip;
+          } catch {
+            // Non-fatal
+          }
+        }
         return sendJson(res, 200, {
-          models: compatible,
-          lyriaModels: [],
-          defaultFast: compatible[0] || '',
-          defaultDeep: compatible[0] || '',
-          defaultLyriaClip: '',
+          models: catalog.models,
+          modelOptions: catalog.modelOptions,
+          lyriaModels,
+          defaultFast: catalog.defaultFast,
+          defaultDeep: catalog.defaultDeep,
+          defaultLyriaClip,
           keyValid: true,
+          activeProvider: 'openrouter',
+          openRouterKeyInfo: keyCheck.keyInfo,
           guestBudget,
           castAppId: CAST_APP_ID,
           warning: ownerWarning,
@@ -988,11 +1302,13 @@ const server = http.createServer(async (req, res) => {
         const discovered = await discoverGeminiModels(effectiveGeminiKey);
         return sendJson(res, 200, {
           models: discovered.models,
+          modelOptions: discovered.modelOptions,
           lyriaModels: discovered.lyriaModels,
           defaultFast: discovered.defaultLite,
           defaultDeep: discovered.defaultMultimodal,
           defaultLyriaClip: discovered.defaultLyriaClip,
           keyValid: discovered.models.length > 0,
+          activeProvider: userGeminiKey ? 'gemini' : 'guest',
           guestBudget,
           castAppId: CAST_APP_ID,
           warning: ownerWarning,
@@ -1001,11 +1317,13 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         models: [],
+        modelOptions: [],
         lyriaModels: [],
         defaultFast: '',
         defaultDeep: '',
         defaultLyriaClip: '',
         keyValid: false,
+        activeProvider: 'offline',
         guestBudget,
         castAppId: CAST_APP_ID,
         warning: ownerWarning,
@@ -1013,8 +1331,10 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendJson(res, 200, {
         models: [],
+        modelOptions: [],
         lyriaModels: [],
         keyValid: false,
+        activeProvider: useOpenRouter ? 'openrouter' : 'gemini',
         guestBudget,
         castAppId: CAST_APP_ID,
         warning: err instanceof Error ? err.message : 'Key verification failed',
@@ -1022,36 +1342,44 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Tier 1 (Helium Multimodal) & Tier 2 (Flash-Lite Small Tweaks)
+  // Tier 1 (Multimodal / Compose) & Tier 2 (Fast / Small Tweaks)
   if (url.pathname === '/api/compose' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req);
       const userGeminiKey = String(req.headers['x-gemini-key'] || '').trim();
       const userOrKey = String(req.headers['x-openrouter-key'] || '').trim();
+      const requestedProvider = String(req.headers['x-ai-provider'] || '').trim().toLowerCase();
       const ownerAuth = verifyOwnerPasscode(req.headers['x-owner-code'], ip);
       if (ownerAuth.locked) {
         return sendJson(res, 429, { error: 'Too many passcode attempts — try again in 15 minutes' });
       }
       const isOwner = ownerAuth.verified;
       const tier = body.tier === 'lite' && !body.audioWavBase64 ? 'lite' : 'multimodal';
+      const requestedThinking = normalizeThinkingLevel(body.thinkingLevel);
 
       let responseObj;
       let guestBudget = getGuestBudgetForIp(ip, isOwner);
 
-      if (userGeminiKey) {
-        responseObj = await callGeminiWithRouting({
-          apiKey: userGeminiKey,
-          preferredModel: body.model,
+      const useOpenRouter =
+        Boolean(userOrKey) && (requestedProvider === 'openrouter' || !userGeminiKey);
+
+      if (useOpenRouter) {
+        responseObj = await callOpenRouter({
+          apiKey: userOrKey,
+          model: body.model,
           tier,
+          thinkingLevel: requestedThinking,
           state: body.state,
           prompt: body.prompt,
           audioWavBase64: body.audioWavBase64,
           humNotes: body.humNotes,
         });
-      } else if (userOrKey) {
-        responseObj = await callOpenRouter({
-          apiKey: userOrKey,
-          model: body.model,
+      } else if (userGeminiKey) {
+        responseObj = await callGeminiWithRouting({
+          apiKey: userGeminiKey,
+          preferredModel: body.model,
+          tier,
+          thinkingLevel: requestedThinking,
           state: body.state,
           prompt: body.prompt,
           audioWavBase64: body.audioWavBase64,
@@ -1064,10 +1392,17 @@ const server = http.createServer(async (req, res) => {
             guestBudget,
           });
         }
+        // Anonymous guest preview caps thinking at 'low' to protect the $1 budget; Owner Mode gets full control!
+        const effectiveThinking = isOwner
+          ? requestedThinking
+          : requestedThinking === 'high' || requestedThinking === 'medium'
+            ? 'low'
+            : requestedThinking;
         responseObj = await callGeminiWithRouting({
           apiKey: GUEST_API_KEY,
-          preferredModel: '',
+          preferredModel: isOwner ? body.model : '',
           tier,
+          thinkingLevel: effectiveThinking,
           state: body.state,
           prompt: body.prompt,
           audioWavBase64: body.audioWavBase64,

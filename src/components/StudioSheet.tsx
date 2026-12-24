@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Tabs } from '@base-ui/react/tabs';
 import {
   Bookmark,
+  Brain,
   Cast,
   Check,
   ChevronDown,
@@ -27,10 +28,12 @@ import { LevelMeter } from './audio/LevelMeter';
 import { cn } from '@/lib/utils';
 import type {
   EnergyState,
+  ModelOption,
   MusicalState,
   ProviderConfig,
   RecentSession,
   SavedSketch,
+  ThinkingLevel,
   TrackId,
   VisualViewId,
 } from '@/engine/types';
@@ -54,6 +57,10 @@ interface StudioSheetProps {
   recentSessions: RecentSession[];
   sketches: SavedSketch[];
   provider: ProviderConfig;
+  availableModels: ModelOption[];
+  availableLyriaModels: string[];
+  activeProvider: 'gemini' | 'openrouter' | 'guest' | 'offline';
+  lastModelUsed: string;
   keyVerifyState: 'idle' | 'checking' | 'valid' | 'invalid';
   keyVerifyMessage: string;
   ownerVerifyError: string;
@@ -93,10 +100,18 @@ interface StudioSheetProps {
 
 const ENERGIES: EnergyState[] = ['intro', 'groove', 'build', 'drop', 'break'];
 
+const THINKING_LEVELS: Array<{ id: ThinkingLevel; label: string; hint: string }> = [
+  { id: 'off', label: 'Minimal', hint: 'Fastest · minimal reasoning tokens (best for live jamming)' },
+  { id: 'low', label: 'Low', hint: 'Balanced · ~1k tokens / low effort for tighter harmony' },
+  { id: 'medium', label: 'Med', hint: 'Deeper · ~4k tokens / medium effort for richer 4-bar phrasing' },
+  { id: 'high', label: 'High', hint: 'Maximum · ~8k tokens / high effort for complex arrangements' },
+];
+
 const STAGE_VIEWS: Array<{ id: VisualViewId; label: string; caption: string }> = [
   { id: 'highway', label: 'Tunnel', caption: '360° Ribbon' },
   { id: 'orbital', label: 'Orbit', caption: '16-Step Clock' },
   { id: 'ridge', label: 'Prism', caption: 'Pitch Towers' },
+  { id: 'matrix', label: 'Grid', caption: '2D LED Matrix' },
 ];
 
 export function StudioSheet({
@@ -108,6 +123,10 @@ export function StudioSheet({
   recentSessions,
   sketches,
   provider,
+  availableModels,
+  availableLyriaModels,
+  activeProvider,
+  lastModelUsed,
   keyVerifyState,
   keyVerifyMessage,
   ownerVerifyError,
@@ -366,7 +385,7 @@ export function StudioSheet({
                     <span>{copiedProjector ? 'Projector URL Copied' : 'Projector Mode'}</span>
                   </button>
                 </div>
-                <div className="mt-2 grid grid-cols-3 gap-2">
+                <div className="mt-2 grid grid-cols-2 gap-2">
                   {STAGE_VIEWS.map((v) => (
                     <button
                       key={v.id}
@@ -776,7 +795,7 @@ export function StudioSheet({
               </div>
             </Tabs.Panel>
 
-            {/* TAB 4: KEYS & MIC (Clean, human, zero jargon) */}
+            {/* TAB 4: KEYS & MODELS */}
             <Tabs.Panel value="connect" className="space-y-3.5">
               {/* Zero-Token Free Studio & Interactive Demo Card */}
               <div className="flex items-center justify-between gap-3 rounded-2xl border border-[#FF5C35]/30 bg-[#FF5C35]/10 p-3.5">
@@ -786,7 +805,7 @@ export function StudioSheet({
                     <span>No API Key Needed to Play</span>
                   </div>
                   <p className="mt-0.5 text-[11px] leading-snug text-stone-300">
-                    12 genres, 3 projection views, offline hum, TheoryLens &amp; WAV/MIDI export run 100% free.
+                    12 genres, 4 stage views (3D + 2D), offline hum, TheoryLens &amp; WAV/MIDI export run 100% free.
                   </p>
                 </div>
                 <button
@@ -809,15 +828,44 @@ export function StudioSheet({
                     Bring Your Own Key
                   </span>
                   <span className="rounded-full bg-[#24222C] px-2.5 py-0.5 text-[10px] font-medium text-stone-300">
-                    {budget.ownerVerified
-                      ? 'Owner'
-                      : provider.geminiApiKey || provider.openRouterApiKey
-                        ? 'BYOK'
-                        : budget.serverHasGuestKey && !budget.budgetExhausted
-                          ? 'Free Preview'
-                          : 'Offline'}
+                    {activeProvider === 'openrouter'
+                      ? 'OpenRouter'
+                      : activeProvider === 'gemini'
+                        ? 'Gemini BYOK'
+                        : budget.ownerVerified
+                          ? 'Owner'
+                          : budget.serverHasGuestKey && !budget.budgetExhausted
+                            ? 'Free Preview'
+                            : 'Offline'}
                   </span>
                 </div>
+
+                {/* Explicit Provider Switcher when both keys are saved */}
+                {provider.geminiApiKey && provider.openRouterApiKey && (
+                  <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-[#1A1820] p-1">
+                    {(['gemini', 'openrouter'] as const).map((pm) => (
+                      <button
+                        key={pm}
+                        type="button"
+                        onClick={() =>
+                          onUpdateProvider({
+                            mode: pm,
+                            fastModel: '',
+                            deepModel: '',
+                          })
+                        }
+                        className={cn(
+                          'rounded-lg py-1.5 text-[11px] font-semibold transition-colors',
+                          provider.mode === pm
+                            ? 'bg-[#F7F5F2] text-[#111014]'
+                            : 'text-stone-400 hover:text-stone-200'
+                        )}
+                      >
+                        {pm === 'gemini' ? 'Use Gemini' : 'Use OpenRouter'}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {(provider.geminiApiKey || provider.openRouterApiKey) && (
                   <div
@@ -834,7 +882,7 @@ export function StudioSheet({
                       {keyVerifyState === 'checking'
                         ? 'Verifying key…'
                         : keyVerifyState === 'valid'
-                          ? '✓ Connected & ready'
+                          ? `✓ ${keyVerifyMessage || 'Connected & ready'}`
                           : keyVerifyState === 'invalid'
                             ? `✕ ${keyVerifyMessage || 'Key rejected'}`
                             : 'Key saved'}
@@ -845,6 +893,8 @@ export function StudioSheet({
                         onUpdateProvider({
                           geminiApiKey: '',
                           openRouterApiKey: '',
+                          fastModel: '',
+                          deepModel: '',
                           mode: 'guest',
                         })
                       }
@@ -860,41 +910,212 @@ export function StudioSheet({
                   <input
                     type="password"
                     value={provider.geminiApiKey}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
                       onUpdateProvider({
-                        geminiApiKey: e.target.value.trim(),
-                        mode: e.target.value.trim()
+                        geminiApiKey: val,
+                        fastModel: '',
+                        deepModel: '',
+                        mode: val
                           ? 'gemini'
                           : provider.openRouterApiKey
                             ? 'openrouter'
                             : 'guest',
-                      })
-                    }
+                      });
+                    }}
                     placeholder="AIza..."
                     className="mt-1 w-full rounded-xl border border-white/10 bg-[#1A1820] px-3 py-2 font-mono text-xs text-[#F7F5F2] placeholder:text-stone-600 focus:border-white/30 focus:outline-none"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-stone-400">OpenRouter Key (Optional)</label>
+                  <label className="block text-[11px] text-stone-400">OpenRouter API Key (Optional)</label>
                   <input
                     type="password"
                     value={provider.openRouterApiKey}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const val = e.target.value.trim();
                       onUpdateProvider({
-                        openRouterApiKey: e.target.value.trim(),
-                        mode: e.target.value.trim()
+                        openRouterApiKey: val,
+                        fastModel: '',
+                        deepModel: '',
+                        mode: val
                           ? 'openrouter'
                           : provider.geminiApiKey
                             ? 'gemini'
                             : 'guest',
-                      })
-                    }
+                      });
+                    }}
                     placeholder="sk-or-v1-..."
                     className="mt-1 w-full rounded-xl border border-white/10 bg-[#1A1820] px-3 py-2 font-mono text-xs text-[#F7F5F2] placeholder:text-stone-600 focus:border-white/30 focus:outline-none"
                   />
                 </div>
               </div>
+
+              {/* Models per Task & Thinking Budget Control */}
+              {(() => {
+                const canSelectModels =
+                  Boolean(provider.geminiApiKey || provider.openRouterApiKey || budget.ownerVerified) &&
+                  availableModels.length > 0;
+                const deepMeta = availableModels.find((m) => m.id === provider.deepModel);
+                const activeThinking =
+                  THINKING_LEVELS.find((t) => t.id === provider.thinkingLevel) || THINKING_LEVELS[0];
+                const isGuestCapped =
+                  activeProvider === 'guest' &&
+                  !budget.ownerVerified &&
+                  (provider.thinkingLevel === 'medium' || provider.thinkingLevel === 'high');
+
+                return (
+                  <div className="space-y-3 rounded-2xl border border-white/10 bg-[#111014] p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2 text-xs font-semibold text-[#F7F5F2]">
+                        <Brain className="h-3.5 w-3.5 text-[#FF5C35]" />
+                        <span>Models &amp; Thinking</span>
+                      </span>
+                      {lastModelUsed && (
+                        <span className="max-w-[165px] truncate rounded-full bg-[#24222C] px-2 py-0.5 font-mono text-[10px] text-stone-300">
+                          Last: {lastModelUsed}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Per-Task Model Assignment */}
+                    <div className="space-y-2.5">
+                      {/* 1. Compose & Audio */}
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] font-medium text-stone-300">
+                            Compose &amp; Audio
+                          </label>
+                          <span className="font-mono text-[10px] text-stone-500">
+                            {deepMeta
+                              ? deepMeta.supportsAudio
+                                ? 'Voice + Hum + Track'
+                                : 'Text + Pitch-Snap Hum'
+                              : 'Voice, Hum & Full Tracks'}
+                          </span>
+                        </div>
+                        {canSelectModels ? (
+                          <select
+                            aria-label="Compose and Audio model"
+                            value={provider.deepModel}
+                            onChange={(e) => onUpdateProvider({ deepModel: e.target.value })}
+                            className="mt-1 w-full rounded-xl border border-white/10 bg-[#1A1820] px-2.5 py-1.5 font-mono text-[11px] text-[#F7F5F2] focus:border-white/30 focus:outline-none"
+                          >
+                            {availableModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.id}
+                                {m.supportsAudio ? ' · Audio' : ''}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="mt-1 truncate rounded-xl border border-white/8 bg-[#1A1820]/75 px-3 py-1.5 font-mono text-[11px] text-stone-300">
+                            {provider.deepModel ||
+                              (activeProvider === 'offline' ? 'Offline Synth Engine' : 'Auto (Discovering…)')}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 2. Quick Tweaks */}
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] font-medium text-stone-300">
+                            Quick Tweaks
+                          </label>
+                          <span className="font-mono text-[10px] text-stone-500">
+                            Fast tempo &amp; groove edits
+                          </span>
+                        </div>
+                        {canSelectModels ? (
+                          <select
+                            aria-label="Quick Tweaks model"
+                            value={provider.fastModel}
+                            onChange={(e) => onUpdateProvider({ fastModel: e.target.value })}
+                            className="mt-1 w-full rounded-xl border border-white/10 bg-[#1A1820] px-2.5 py-1.5 font-mono text-[11px] text-[#F7F5F2] focus:border-white/30 focus:outline-none"
+                          >
+                            {availableModels.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.id}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="mt-1 truncate rounded-xl border border-white/8 bg-[#1A1820]/75 px-3 py-1.5 font-mono text-[11px] text-stone-300">
+                            {provider.fastModel ||
+                              (activeProvider === 'offline' ? 'Offline Instant Chips' : 'Auto (Discovering…)')}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 3. Sung Vocals (Lyria) */}
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] font-medium text-stone-300">
+                            Sung Vocals &amp; Radio Master
+                          </label>
+                          <span className="font-mono text-[10px] text-stone-500">Lyria Audio</span>
+                        </div>
+                        {canSelectModels && availableLyriaModels.length > 0 ? (
+                          <select
+                            aria-label="Sung Vocals Lyria model"
+                            value={provider.lyriaModel}
+                            onChange={(e) => onUpdateProvider({ lyriaModel: e.target.value })}
+                            className="mt-1 w-full rounded-xl border border-white/10 bg-[#1A1820] px-2.5 py-1.5 font-mono text-[11px] text-[#F7F5F2] focus:border-white/30 focus:outline-none"
+                          >
+                            {availableLyriaModels.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="mt-1 truncate rounded-xl border border-white/8 bg-[#1A1820]/75 px-3 py-1.5 font-mono text-[11px] text-stone-400">
+                            {provider.lyriaModel ||
+                              (activeProvider === 'openrouter'
+                                ? 'Requires Gemini key (optional)'
+                                : activeProvider === 'offline'
+                                  ? 'Unavailable offline'
+                                  : 'Not available on key')}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Thinking Budget Selector */}
+                    <div className="border-t border-white/8 pt-3">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-stone-300">Thinking Budget</span>
+                        <span className="font-mono text-[10px] text-[#FF5C35]">
+                          {activeThinking.label}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+                        {THINKING_LEVELS.map((tl) => (
+                          <button
+                            key={tl.id}
+                            type="button"
+                            onClick={() => onUpdateProvider({ thinkingLevel: tl.id })}
+                            className={cn(
+                              'rounded-xl border py-1.5 text-xs font-medium transition-colors',
+                              provider.thinkingLevel === tl.id
+                                ? 'border-[#FF5C35]/80 bg-[#FF5C35]/20 text-[#F7F5F2]'
+                                : 'border-white/8 bg-[#1A1820] text-stone-400 hover:border-white/20 hover:text-stone-200'
+                            )}
+                          >
+                            {tl.label}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="mt-1.5 text-[11px] leading-snug text-stone-400">
+                        {isGuestCapped
+                          ? 'Free preview caps thinking at Low — add a BYOK key or unlock Owner Mode for Med/High.'
+                          : activeThinking.hint}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="rounded-2xl border border-white/8 bg-[#111014] p-3.5">
                 <label className="block text-xs font-semibold text-[#F7F5F2]">Microphone</label>

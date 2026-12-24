@@ -1,4 +1,4 @@
-export type VisualViewId = 'highway' | 'orbital' | 'ridge';
+export type VisualViewId = 'highway' | 'orbital' | 'ridge' | 'matrix';
 
 export type EnergyState = 'intro' | 'groove' | 'build' | 'drop' | 'break';
 
@@ -163,6 +163,15 @@ export interface GuestBudgetInfo {
   ownerVerified?: boolean;
 }
 
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
+
+export interface ModelOption {
+  id: string;
+  name: string;
+  supportsAudio?: boolean;
+  supportsReasoning?: boolean;
+}
+
 export interface ProviderConfig {
   mode: 'guest' | 'local' | 'gemini' | 'openrouter';
   geminiApiKey: string;
@@ -171,6 +180,7 @@ export interface ProviderConfig {
   fastModel: string;
   deepModel: string;
   lyriaModel: string;
+  thinkingLevel: ThinkingLevel;
   preferredMicId: string;
   guestBudget: GuestBudgetInfo;
 }

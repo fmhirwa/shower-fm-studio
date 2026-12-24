@@ -38,11 +38,13 @@ import {
 } from '@/engine/starterWorlds';
 import type {
   GuestBudgetInfo,
+  ModelOption,
   MusicalState,
   ProviderConfig,
   RecentSession,
   SavedSketch,
   SuggestionChip,
+  ThinkingLevel,
   TimedLyric,
   TransportSnapshot,
   VisualViewId,
@@ -71,11 +73,12 @@ const DEFAULT_BUDGET: GuestBudgetInfo = {
   ownerVerified: false,
 };
 
-const VIEW_CYCLE: VisualViewId[] = ['highway', 'orbital', 'ridge'];
+const VIEW_CYCLE: VisualViewId[] = ['highway', 'orbital', 'ridge', 'matrix'];
 const VIEW_LABEL: Record<VisualViewId, string> = {
   highway: 'Tunnel',
   orbital: 'Orbit',
   ridge: 'Prism',
+  matrix: 'Grid',
 };
 
 function loadInitialProvider(): ProviderConfig {
@@ -83,18 +86,28 @@ function loadInitialProvider(): ProviderConfig {
     const raw = localStorage.getItem(PROVIDER_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ProviderConfig>;
+      const savedMode =
+        parsed.mode === 'openrouter' && parsed.openRouterApiKey
+          ? 'openrouter'
+          : parsed.mode === 'gemini' && parsed.geminiApiKey
+            ? 'gemini'
+            : parsed.geminiApiKey
+              ? 'gemini'
+              : parsed.openRouterApiKey
+                ? 'openrouter'
+                : 'guest';
+      const tl = parsed.thinkingLevel;
+      const thinkingLevel: ThinkingLevel =
+        tl === 'low' || tl === 'medium' || tl === 'high' || tl === 'off' ? tl : 'off';
       return {
-        mode: parsed.geminiApiKey
-          ? 'gemini'
-          : parsed.openRouterApiKey
-            ? 'openrouter'
-            : 'guest',
+        mode: savedMode,
         geminiApiKey: parsed.geminiApiKey || '',
         openRouterApiKey: parsed.openRouterApiKey || '',
         ownerCode: parsed.ownerCode || '',
         fastModel: parsed.fastModel || '',
         deepModel: parsed.deepModel || '',
         lyriaModel: parsed.lyriaModel || '',
+        thinkingLevel,
         preferredMicId: parsed.preferredMicId || '',
         guestBudget: DEFAULT_BUDGET,
       };
@@ -110,6 +123,7 @@ function loadInitialProvider(): ProviderConfig {
     fastModel: '',
     deepModel: '',
     lyriaModel: '',
+    thinkingLevel: 'off',
     preferredMicId: '',
     guestBudget: DEFAULT_BUDGET,
   };
@@ -189,7 +203,10 @@ function StudioApp() {
   const initialPairParam = (searchParams?.get('pair') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
   const requestedView = searchParams?.get('view') as VisualViewId | null;
   const initialView: VisualViewId | null =
-    requestedView === 'highway' || requestedView === 'orbital' || requestedView === 'ridge'
+    requestedView === 'highway' ||
+    requestedView === 'orbital' ||
+    requestedView === 'ridge' ||
+    requestedView === 'matrix'
       ? requestedView
       : null;
 
@@ -258,8 +275,12 @@ function StudioApp() {
   const [renderingLyria, setRenderingLyria] = useState(false);
   const [timedLyrics, setTimedLyrics] = useState<TimedLyric[]>([]);
 
-  // AI Provider, Owner Passcode & Instant Key Verification
+  // AI Provider, Owner Passcode, Discovered Models & Instant Key Verification
   const [provider, setProvider] = useState<ProviderConfig>(() => loadInitialProvider());
+  const [availableModels, setAvailableModels] = useState<ModelOption[]>([]);
+  const [availableLyriaModels, setAvailableLyriaModels] = useState<string[]>([]);
+  const [activeProvider, setActiveProvider] = useState<'gemini' | 'openrouter' | 'guest' | 'offline'>('offline');
+  const [lastModelUsed, setLastModelUsed] = useState('');
   const [keyVerifyState, setKeyVerifyState] = useState<'idle' | 'checking' | 'valid' | 'invalid'>('idle');
   const [keyVerifyMessage, setKeyVerifyMessage] = useState('');
   const [ownerVerifyError, setOwnerVerifyError] = useState('');
@@ -393,13 +414,24 @@ function StudioApp() {
       if (provider.geminiApiKey) headers['x-gemini-key'] = provider.geminiApiKey;
       if (provider.openRouterApiKey) headers['x-openrouter-key'] = provider.openRouterApiKey;
       if (provider.ownerCode) headers['x-owner-code'] = provider.ownerCode;
+      if (provider.mode === 'openrouter' || provider.mode === 'gemini') {
+        headers['x-ai-provider'] = provider.mode;
+      }
       const res = await fetch('/api/models', { headers });
       const data = await readJsonSafe<{
         models?: string[];
+        modelOptions?: ModelOption[];
+        lyriaModels?: string[];
         defaultFast?: string;
         defaultDeep?: string;
         defaultLyriaClip?: string;
         keyValid?: boolean;
+        activeProvider?: 'gemini' | 'openrouter' | 'guest' | 'offline';
+        openRouterKeyInfo?: {
+          label?: string;
+          limitRemaining?: number | null;
+          isFreeTier?: boolean;
+        } | null;
         warning?: string;
         castAppId?: string;
         guestBudget?: GuestBudgetInfo;
@@ -407,15 +439,39 @@ function StudioApp() {
       if (typeof data.castAppId === 'string') {
         setCastAppId(data.castAppId);
       }
-      if (data.guestBudget) {
-        setProvider((prev) => ({
-          ...prev,
-          fastModel: prev.fastModel || data.defaultFast || '',
-          deepModel: prev.deepModel || data.defaultDeep || '',
-          lyriaModel: prev.lyriaModel || data.defaultLyriaClip || '',
-          guestBudget: data.guestBudget || prev.guestBudget,
-        }));
+      if (data.activeProvider) {
+        setActiveProvider(data.activeProvider);
       }
+      const discoveredOpts: ModelOption[] =
+        Array.isArray(data.modelOptions) && data.modelOptions.length > 0
+          ? data.modelOptions
+          : (data.models || []).map((id) => ({ id, name: id }));
+      setAvailableModels(discoveredOpts);
+      setAvailableLyriaModels(Array.isArray(data.lyriaModels) ? data.lyriaModels : []);
+
+      const isOpenRouterActive = data.activeProvider === 'openrouter';
+      const modelFitsProvider = (m: string) => {
+        if (!m) return false;
+        return isOpenRouterActive ? m.includes('/') : !m.includes('/');
+      };
+
+      setProvider((prev) => ({
+        ...prev,
+        fastModel:
+          prev.fastModel && modelFitsProvider(prev.fastModel)
+            ? prev.fastModel
+            : data.defaultFast || '',
+        deepModel:
+          prev.deepModel && modelFitsProvider(prev.deepModel)
+            ? prev.deepModel
+            : data.defaultDeep || '',
+        lyriaModel:
+          prev.lyriaModel && (!data.lyriaModels?.length || data.lyriaModels.includes(prev.lyriaModel))
+            ? prev.lyriaModel
+            : data.defaultLyriaClip || '',
+        guestBudget: data.guestBudget || prev.guestBudget,
+      }));
+
       if (!res.ok) {
         if (hasOwnerCode) setOwnerVerifyError(data.warning || data.error || 'Passcode check failed');
         if (hasUserKey) {
@@ -434,7 +490,18 @@ function StudioApp() {
       if (hasUserKey) {
         if (data.keyValid) {
           setKeyVerifyState('valid');
-          setKeyVerifyMessage(`Connected · ${data.defaultDeep || data.models?.[0] || 'Ready'}`);
+          if (isOpenRouterActive) {
+            const rem = data.openRouterKeyInfo?.limitRemaining;
+            const detail =
+              typeof rem === 'number'
+                ? `$${rem.toFixed(2)} left`
+                : data.openRouterKeyInfo?.isFreeTier
+                  ? 'Free tier'
+                  : `${discoveredOpts.length} models`;
+            setKeyVerifyMessage(`OpenRouter connected · ${detail}`);
+          } else {
+            setKeyVerifyMessage(`Gemini connected · ${data.defaultDeep || data.models?.[0] || 'Ready'}`);
+          }
         } else {
           setKeyVerifyState('invalid');
           setKeyVerifyMessage(data.warning || 'Key rejected — check and retry');
@@ -449,7 +516,7 @@ function StudioApp() {
         setKeyVerifyMessage('Network error verifying key');
       }
     }
-  }, [provider.geminiApiKey, provider.openRouterApiKey, provider.ownerCode]);
+  }, [provider.geminiApiKey, provider.openRouterApiKey, provider.ownerCode, provider.mode]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -465,12 +532,14 @@ function StudioApp() {
         localStorage.setItem(
           PROVIDER_STORAGE_KEY,
           JSON.stringify({
+            mode: next.mode,
             geminiApiKey: next.geminiApiKey,
             openRouterApiKey: next.openRouterApiKey,
             ownerCode: next.ownerCode,
             fastModel: next.fastModel,
             deepModel: next.deepModel,
             lyriaModel: next.lyriaModel,
+            thinkingLevel: next.thinkingLevel,
             preferredMicId: next.preferredMicId,
           })
         );
@@ -896,6 +965,9 @@ function StudioApp() {
         if (provider.geminiApiKey) headers['x-gemini-key'] = provider.geminiApiKey;
         if (provider.openRouterApiKey) headers['x-openrouter-key'] = provider.openRouterApiKey;
         if (provider.ownerCode) headers['x-owner-code'] = provider.ownerCode;
+        if (provider.mode === 'openrouter' || provider.mode === 'gemini') {
+          headers['x-ai-provider'] = provider.mode;
+        }
 
         const res = await fetch('/api/compose', {
           method: 'POST',
@@ -907,6 +979,7 @@ function StudioApp() {
             audioWavBase64: payload.audioWavBase64,
             humNotes: payload.humNotes,
             tier: resolvedTier,
+            thinkingLevel: provider.thinkingLevel,
             model: resolvedTier === 'lite' ? provider.fastModel || undefined : provider.deepModel || undefined,
           }),
         });
@@ -916,11 +989,15 @@ function StudioApp() {
           outcome?: string;
           wantsVocals?: boolean;
           vocalPrompt?: string;
+          modelUsed?: string;
           guestBudget?: GuestBudgetInfo;
         }>(res);
 
         if (data.guestBudget) {
           setProvider((prev) => ({ ...prev, guestBudget: data.guestBudget! }));
+        }
+        if (data.modelUsed) {
+          setLastModelUsed(data.modelUsed);
         }
 
         if (!res.ok || !data.state) {
@@ -1776,6 +1853,10 @@ function StudioApp() {
         recentSessions={recentSessions}
         sketches={sketches}
         provider={provider}
+        availableModels={availableModels}
+        availableLyriaModels={availableLyriaModels}
+        activeProvider={activeProvider}
+        lastModelUsed={lastModelUsed}
         keyVerifyState={keyVerifyState}
         keyVerifyMessage={keyVerifyMessage}
         ownerVerifyError={ownerVerifyError}

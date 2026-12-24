@@ -1,7 +1,7 @@
 {
   "name": "shower-fm-studio",
-  "version": "3.1.0",
-  "description": "Shower FM — Hum like nobody's listening. Open-source 3D live AI & offline music composer studio.",
+  "version": "1.0.0",
+  "description": "Shower FM — Hum like nobody's listening. Open-source 3D & 2D live AI and offline music composer studio.",
   "type": "module",
   "scripts": {
     "dev": "vite",

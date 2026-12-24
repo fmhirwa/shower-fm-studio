@@ -236,6 +236,7 @@ export function NoteHighway3D({
   dropPulseKey,
 }: NoteHighway3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const matrixCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef<MusicalState>(state);
   const isActiveStageRef = useRef<boolean>(isActiveStage);
   const activeLyricRef = useRef<string>(activeLyric);
@@ -919,6 +920,8 @@ export function NoteHighway3D({
     const clock = new THREE.Clock();
     let rafId = 0;
     let idleRingScroll = 0;
+    const matrixRipples: Array<{ col: number; row: number; age: number; color: string }> = [];
+    let matrixLastCol = -1;
 
     const animate = () => {
       rafId = requestAnimationFrame(animate);
@@ -1472,6 +1475,268 @@ export function NoteHighway3D({
       });
 
       renderer.render(scene, camera);
+
+      // 9. VIEW 4 (2D): LAUNCHPAD / TENORI-ON 16x8 LED STEP MATRIX
+      const mCanvas = matrixCanvasRef.current;
+      if (mCanvas) {
+        if (activeView !== 'matrix') {
+          if (mCanvas.style.opacity !== '0') {
+            mCanvas.style.opacity = '0';
+          }
+        } else {
+          if (mCanvas.style.opacity !== '1') {
+            mCanvas.style.opacity = '1';
+          }
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const cw = container.clientWidth;
+          const ch = container.clientHeight;
+          const targetW = Math.max(1, Math.round(cw * dpr));
+          const targetH = Math.max(1, Math.round(ch * dpr));
+          if (mCanvas.width !== targetW || mCanvas.height !== targetH) {
+            mCanvas.width = targetW;
+            mCanvas.height = targetH;
+          }
+          const ctx = mCanvas.getContext('2d');
+          if (ctx) {
+            ctx.save();
+            ctx.scale(dpr, dpr);
+            ctx.clearRect(0, 0, cw, ch);
+
+            const COLS = 16;
+            const ROWS = 8;
+            const curBar = Math.floor((((stepFloat % 64) + 64) % 64) / 16);
+            const curStepInBar = ((stepFloat % 16) + 16) % 16;
+            const curCol = Math.floor(curStepInBar) % COLS;
+            const barOffset = curBar * 16;
+
+            // Build 8x16 pattern grid for active bar (0ms synced to MusicalState)
+            // Rows: 0=Lead Hi, 1=Lead Lo/Arp, 2-4=Chords (3 pitch tiers), 5=Bass, 6=Snare/Hat, 7=Kick
+            const grid = new Uint8Array(ROWS * COLS);
+            const gridColors: string[] = [
+              '#FF5C35', // Row 0: Lead High
+              '#FFB38A', // Row 1: Lead / Arp
+              '#F4A261', // Row 2: Chords High
+              '#F4A261', // Row 3: Chords Mid
+              '#E76F51', // Row 4: Chords Low
+              '#67E8F9', // Row 5: Bass
+              '#FFD166', // Row 6: Snare / Hat
+              '#FF5C35', // Row 7: Kick
+            ];
+
+            if (isTrackAudible(st, 'drums')) {
+              for (let c = 0; c < COLS; c++) {
+                const hit = st.drums[barOffset + c];
+                if (!hit) continue;
+                if (hit.kick && hit.kick >= 0.25) grid[7 * COLS + c] = 2;
+                if ((hit.snare && hit.snare >= 0.25) || (hit.perc && hit.perc >= 0.25)) grid[6 * COLS + c] = 2;
+                else if (hit.hat && hit.hat >= 0.25) grid[6 * COLS + c] = 1;
+              }
+            }
+            if (isTrackAudible(st, 'bass')) {
+              for (const n of st.tracks.bass.notes) {
+                if (n.step >= barOffset && n.step < barOffset + 16) {
+                  const col = n.step - barOffset;
+                  grid[5 * COLS + col] = 2;
+                  const tailSteps = Math.min(3, Math.floor((n.duration || 1) - 0.5));
+                  for (let tStep = 1; tStep <= tailSteps && col + tStep < COLS; tStep++) {
+                    if (grid[5 * COLS + col + tStep] === 0) grid[5 * COLS + col + tStep] = 1;
+                  }
+                }
+              }
+            }
+            if (isTrackAudible(st, 'chords')) {
+              for (const n of st.tracks.chords.notes) {
+                if (n.step >= barOffset && n.step < barOffset + 16) {
+                  const col = n.step - barOffset;
+                  const tier = n.midi >= 64 ? 2 : n.midi >= 56 ? 3 : 4;
+                  grid[tier * COLS + col] = 2;
+                  const tailSteps = Math.min(3, Math.floor((n.duration || 1) - 0.5));
+                  for (let tStep = 1; tStep <= tailSteps && col + tStep < COLS; tStep++) {
+                    if (grid[tier * COLS + col + tStep] === 0) grid[tier * COLS + col + tStep] = 1;
+                  }
+                }
+              }
+            }
+            (['lead', 'arp'] as const).forEach((tid) => {
+              if (!isTrackAudible(st, tid)) return;
+              for (const n of st.tracks[tid].notes) {
+                if (n.step >= barOffset && n.step < barOffset + 16) {
+                  const col = n.step - barOffset;
+                  const row = n.midi >= 68 ? 0 : 1;
+                  grid[row * COLS + col] = 2;
+                  const tailSteps = Math.min(2, Math.floor((n.duration || 1) - 0.5));
+                  for (let tStep = 1; tStep <= tailSteps && col + tStep < COLS; tStep++) {
+                    if (grid[row * COLS + col + tStep] === 0) grid[row * COLS + col + tStep] = 1;
+                  }
+                }
+              }
+            });
+
+            // Trigger Tenori-on radial shockwave ripples when playhead enters a new step
+            if (isPlaying && curCol !== matrixLastCol) {
+              matrixLastCol = curCol;
+              for (let r = 0; r < ROWS; r++) {
+                if (grid[r * COLS + curCol] >= 2) {
+                  matrixRipples.push({ col: curCol, row: r, age: 0, color: gridColors[r] });
+                }
+              }
+              if (matrixRipples.length > 24) matrixRipples.splice(0, matrixRipples.length - 24);
+            }
+            for (let i = matrixRipples.length - 1; i >= 0; i--) {
+              matrixRipples[i].age += dt * 7.5;
+              if (matrixRipples[i].age > 4.2) matrixRipples.splice(i, 1);
+            }
+
+            // Responsive hardware deck geometry (clean margins on 390px mobile AND 16:9 TVs)
+            const portrait = cw < ch;
+            const deckW = portrait ? Math.min(cw - 24, 420) : Math.min(cw * 0.78, 1020);
+            const padAreaPadX = portrait ? 12 : 24;
+            const headerH = portrait ? 44 : 56;
+            const footerH = portrait ? 28 : 34;
+            const gap = portrait ? 4 : 8;
+            const padSize = Math.floor((deckW - padAreaPadX * 2 - gap * (COLS - 1)) / COLS);
+            const gridW = padSize * COLS + gap * (COLS - 1);
+            const gridH = padSize * ROWS + gap * (ROWS - 1);
+            const deckH = headerH + gridH + footerH + (portrait ? 18 : 28);
+            const deckX = Math.round((cw - deckW) * 0.5);
+            const deckY = Math.round((ch - deckH) * (portrait ? 0.45 : 0.5));
+
+            // Carbon translucent hardware chassis
+            const drawRoundRect = (x: number, y: number, w: number, h: number, r: number) => {
+              ctx.beginPath();
+              ctx.roundRect(x, y, w, h, r);
+            };
+            drawRoundRect(deckX, deckY, deckW, deckH, portrait ? 20 : 28);
+            ctx.fillStyle = 'rgba(14, 12, 18, 0.76)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            // Header bar: Active Chord + 4 Bar LEDs + BPM
+            const chordName = st.chords[curBar] || st.key;
+            ctx.fillStyle = '#F7F5F2';
+            ctx.font = `700 ${portrait ? 18 : 26}px "Plus Jakarta Sans", system-ui, sans-serif`;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(chordName, deckX + padAreaPadX, deckY + headerH * 0.54);
+
+            // 4 Bar LED pills centered in deck header
+            const barDotW = portrait ? 18 : 32;
+            const barDotGap = portrait ? 6 : 10;
+            const barTotalW = barDotW * 4 + barDotGap * 3;
+            const barStartX = deckX + (deckW - barTotalW) * 0.5;
+            for (let b = 0; b < 4; b++) {
+              drawRoundRect(barStartX + b * (barDotW + barDotGap), deckY + headerH * 0.54 - 3, barDotW, 6, 3);
+              ctx.fillStyle = b === curBar ? '#FF5C35' : 'rgba(255, 255, 255, 0.16)';
+              ctx.fill();
+            }
+
+            ctx.fillStyle = 'rgba(247, 245, 242, 0.65)';
+            ctx.font = `500 ${portrait ? 11 : 14}px "JetBrains Mono", monospace`;
+            ctx.textAlign = 'right';
+            ctx.fillText(`${st.bpm} BPM`, deckX + deckW - padAreaPadX, deckY + headerH * 0.54);
+
+            // 16x8 LED Pad Matrix
+            const gridStartX = deckX + (deckW - gridW) * 0.5;
+            const gridStartY = deckY + headerH + (portrait ? 4 : 8);
+
+            // Continuous sweeping vertical playhead beam behind active column
+            const beamX = gridStartX + (curStepInBar / COLS) * (gridW + gap);
+            ctx.fillStyle = 'rgba(255, 92, 53, 0.14)';
+            drawRoundRect(Math.min(gridStartX + gridW - padSize, beamX) - 2, gridStartY - 4, padSize + 4, gridH + 8, 6);
+            ctx.fill();
+
+            for (let r = 0; r < ROWS; r++) {
+              for (let c = 0; c < COLS; c++) {
+                const px = gridStartX + c * (padSize + gap);
+                const py = gridStartY + r * (padSize + gap);
+                const cell = grid[r * COLS + c];
+                const isBeatCol = c % 4 === 0;
+                const isPlayCol = isPlaying && c === curCol;
+
+                // Accumulate Tenori-on ripple glow on this pad
+                let rippleGlow = 0;
+                let rippleColor = gridColors[r];
+                for (let k = 0; k < matrixRipples.length; k++) {
+                  const rp = matrixRipples[k];
+                  const dist = Math.hypot(c - rp.col, r - rp.row);
+                  const wave = Math.exp(-Math.pow(dist - rp.age, 2) * 1.8) * Math.max(0, 1 - rp.age / 4.2);
+                  if (wave > rippleGlow) {
+                    rippleGlow = wave;
+                    rippleColor = rp.color;
+                  }
+                }
+
+                // Voice live hum lights up top melody rows on active playhead column
+                const voiceHit = voice.active && voice.level > 0.1 && isPlayCol && r <= 1;
+
+                drawRoundRect(px, py, padSize, padSize, Math.max(3, Math.floor(padSize * 0.24)));
+
+                if (voiceHit || (cell >= 2 && isPlayCol)) {
+                  ctx.shadowColor = gridColors[r];
+                  ctx.shadowBlur = portrait ? 12 : 20;
+                  ctx.fillStyle = '#FFF7F2';
+                  ctx.fill();
+                  ctx.shadowBlur = 0;
+                } else if (cell === 1 && isPlayCol) {
+                  ctx.shadowColor = gridColors[r];
+                  ctx.shadowBlur = portrait ? 8 : 14;
+                  ctx.fillStyle = gridColors[r];
+                  ctx.fill();
+                  ctx.shadowBlur = 0;
+                } else if (cell >= 2) {
+                  ctx.fillStyle = gridColors[r];
+                  ctx.globalAlpha = 0.82;
+                  ctx.fill();
+                  ctx.globalAlpha = 1;
+                } else if (cell === 1) {
+                  ctx.fillStyle = gridColors[r];
+                  ctx.globalAlpha = 0.34;
+                  ctx.fill();
+                  ctx.globalAlpha = 1;
+                } else if (rippleGlow > 0.08) {
+                  ctx.fillStyle = rippleColor;
+                  ctx.globalAlpha = Math.min(0.62, rippleGlow * 0.65);
+                  ctx.fill();
+                  ctx.globalAlpha = 1;
+                } else {
+                  ctx.fillStyle = isPlayCol
+                    ? 'rgba(255, 255, 255, 0.15)'
+                    : isBeatCol
+                      ? 'rgba(255, 255, 255, 0.09)'
+                      : 'rgba(255, 255, 255, 0.045)';
+                  ctx.fill();
+                }
+              }
+            }
+
+            // Bottom legend strip inside chassis
+            const legendY = deckY + deckH - footerH * 0.45;
+            const legendItems = [
+              { label: 'LEAD', color: '#FF5C35' },
+              { label: 'KEYS', color: '#F4A261' },
+              { label: 'BASS', color: '#67E8F9' },
+              { label: 'DRUM', color: '#FFD166' },
+            ];
+            const itemStep = gridW / legendItems.length;
+            ctx.font = `600 ${portrait ? 9 : 11}px "JetBrains Mono", monospace`;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            legendItems.forEach((item, idx) => {
+              const lx = gridStartX + idx * itemStep;
+              ctx.fillStyle = item.color;
+              ctx.beginPath();
+              ctx.arc(lx + 4, legendY, 3.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.fillStyle = 'rgba(247, 245, 242, 0.65)';
+              ctx.fillText(item.label, lx + 12, legendY);
+            });
+
+            ctx.restore();
+          }
+        }
+      }
     };
 
     animate();
@@ -1497,10 +1762,18 @@ export function NoteHighway3D({
   }, []);
 
   return (
-    <div
-      ref={containerRef}
-      className="pointer-events-none fixed inset-0 z-0 h-full w-full overflow-hidden"
-      aria-hidden="true"
-    />
+    <>
+      <div
+        ref={containerRef}
+        className="pointer-events-none fixed inset-0 z-0 h-full w-full overflow-hidden"
+        aria-hidden="true"
+      />
+      <canvas
+        ref={matrixCanvasRef}
+        className="pointer-events-none fixed inset-0 z-[1] h-full w-full transition-opacity duration-200"
+        style={{ opacity: 0 }}
+        aria-hidden="true"
+      />
+    </>
   );
 }
